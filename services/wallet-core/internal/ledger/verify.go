@@ -63,7 +63,7 @@ func (e *Engine) VerifyHashChain(ctx context.Context) (*ChainVerificationResult,
 			SELECT sub_account_id, direction, amount_minor, currency
 			FROM ledger_entries
 			WHERE transaction_id = $1
-			ORDER BY id ASC
+			ORDER BY direction DESC, sub_account_id ASC, amount_minor ASC
 		`, t.id)
 		if err != nil {
 			return nil, fmt.Errorf("query entries for tx %s: %w", t.id, err)

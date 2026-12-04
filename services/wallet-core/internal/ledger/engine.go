@@ -298,7 +298,18 @@ func uniqueSortedAccountIDs(postings []Posting) []uuid.UUID {
 }
 
 func computeTxHash(prevHash, idempotencyKey, txType, reference string, postings []Posting) (string, error) {
-	canonical, err := json.Marshal(postings)
+	norm := make([]Posting, len(postings))
+	copy(norm, postings)
+	sort.Slice(norm, func(i, j int) bool {
+		if norm[i].Direction != norm[j].Direction {
+			return norm[i].Direction > norm[j].Direction // DEBIT before CREDIT
+		}
+		if norm[i].SubAccountID != norm[j].SubAccountID {
+			return norm[i].SubAccountID.String() < norm[j].SubAccountID.String()
+		}
+		return norm[i].AmountMinor < norm[j].AmountMinor
+	})
+	canonical, err := json.Marshal(norm)
 	if err != nil {
 		return "", err
 	}
