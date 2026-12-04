@@ -73,6 +73,19 @@ func main() {
 		writeJSON(w, http.StatusCreated, profile)
 	})
 
+	r.Get("/v1/ledger/verify", func(w http.ResponseWriter, r *http.Request) {
+		res, err := engine.VerifyHashChain(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		status := http.StatusOK
+		if !res.Valid {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, res)
+	})
+
 	r.Get("/v1/wallets/{userID}", func(w http.ResponseWriter, r *http.Request) {
 		uid, err := uuid.Parse(chi.URLParam(r, "userID"))
 		if err != nil {
