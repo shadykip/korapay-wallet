@@ -171,10 +171,18 @@ func (s *Service) lookupUserBucket(ctx context.Context, userID uuid.UUID, bucket
 func (s *Service) lookupSystemBucket(ctx context.Context, bucket, currency string) (uuid.UUID, error) {
 	var id uuid.UUID
 	err := s.pool.QueryRow(ctx, `
+		WITH inserted AS (
+			INSERT INTO sub_accounts (user_id, owner_type, bucket, currency, balance_minor)
+			SELECT NULL, 'SYSTEM', $1, $2, 0
+			WHERE NOT EXISTS (
+				SELECT 1 FROM sub_accounts WHERE owner_type = 'SYSTEM' AND bucket = $1 AND currency = $2
+			)
+			RETURNING id
+		)
+		SELECT id FROM inserted
+		UNION ALL
 		SELECT id FROM sub_accounts WHERE owner_type = 'SYSTEM' AND bucket = $1 AND currency = $2
+		LIMIT 1
 	`, bucket, currency).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil, ledger.ErrAccountNotFound
-	}
 	return id, err
 }
