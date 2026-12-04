@@ -21,7 +21,7 @@ func (e *Engine) VerifyHashChain(ctx context.Context) (*ChainVerificationResult,
 	rows, err := e.pool.Query(ctx, `
 		SELECT id, idempotency_key, tx_type, reference, prev_hash, tx_hash
 		FROM ledger_transactions
-		ORDER BY created_at ASC, id ASC
+		ORDER BY seq_num ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("query ledger_transactions: %w", err)

@@ -171,7 +171,7 @@ func (e *Engine) PostTransaction(ctx context.Context, in PostTransactionInput) (
 
 	prevHash := GenesisHash
 	err = tx.QueryRow(ctx, `
-		SELECT tx_hash FROM ledger_transactions ORDER BY created_at DESC, id DESC LIMIT 1
+		SELECT tx_hash FROM ledger_transactions ORDER BY seq_num DESC LIMIT 1
 	`).Scan(&prevHash)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("fetch prev_hash: %w", err)
