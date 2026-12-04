@@ -1,0 +1,2 @@
+ALTER TABLE ledger_transactions
+    ADD COLUMN IF NOT EXISTS seq_num BIGSERIAL NOT NULL UNIQUE;
