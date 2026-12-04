@@ -173,15 +173,15 @@ func (s *Service) lookupSystemBucket(ctx context.Context, bucket, currency strin
 	err := s.pool.QueryRow(ctx, `
 		WITH inserted AS (
 			INSERT INTO sub_accounts (user_id, owner_type, bucket, currency, balance_minor)
-			SELECT NULL, 'SYSTEM', $1, $2, 0
+			SELECT NULL, 'SYSTEM', $1::varchar, $2::char(3), 0
 			WHERE NOT EXISTS (
-				SELECT 1 FROM sub_accounts WHERE owner_type = 'SYSTEM' AND bucket = $1 AND currency = $2
+				SELECT 1 FROM sub_accounts WHERE owner_type = 'SYSTEM' AND bucket = $1::varchar AND currency = $2::char(3)
 			)
 			RETURNING id
 		)
 		SELECT id FROM inserted
 		UNION ALL
-		SELECT id FROM sub_accounts WHERE owner_type = 'SYSTEM' AND bucket = $1 AND currency = $2
+		SELECT id FROM sub_accounts WHERE owner_type = 'SYSTEM' AND bucket = $1::varchar AND currency = $2::char(3)
 		LIMIT 1
 	`, bucket, currency).Scan(&id)
 	return id, err
