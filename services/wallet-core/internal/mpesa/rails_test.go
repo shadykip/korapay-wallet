@@ -20,7 +20,7 @@ import (
 func TestMpesaSTKPushesAndTwoPhaseB2CSettlement(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://korapay:korapay_dev_secret@127.0.0.1:5433/korapay_wallet?sslmode=disable"
+		dbURL = "postgres://korapay:korapay_secret@127.0.0.1:5433/korapay_wallet?sslmode=disable"
 	}
 	redisAddr := os.Getenv("REDIS_ADDR")
 	if redisAddr == "" {

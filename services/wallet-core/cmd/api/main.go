@@ -27,7 +27,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dbURL := envOrDefault("DATABASE_URL", "postgres://korapay:korapay_dev_secret@127.0.0.1:5433/korapay_wallet?sslmode=disable")
+	dbURL := envOrDefault("DATABASE_URL", "postgres://korapay:korapay_secret@127.0.0.1:5433/korapay_wallet?sslmode=disable")
 	redisAddr := envOrDefault("REDIS_ADDR", "127.0.0.1:6385")
 	webhookSecret := envOrDefault("MPESA_WEBHOOK_SECRET", "korapay-daraja-dev-hmac-secret")
 	port := envOrDefault("PORT", "8080")
