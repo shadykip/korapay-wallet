@@ -22,6 +22,7 @@ import (
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/ledger"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/merchant"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/mpesa"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/outbox"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/reconcile"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/savings"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/transfer"
@@ -55,6 +56,8 @@ func main() {
 	merchantSvc := merchant.NewService(pool, engine, guards)
 	savingsSvc := savings.NewService(pool, engine)
 	auditor := reconcile.NewAuditor(pool, engine)
+	outboxRelay := outbox.NewRelay(pool, rdb, outbox.DefaultStreamKey)
+	go outboxRelay.RunWorker(ctx, 250*time.Millisecond)
 	mpesaSvc := mpesa.NewService(pool, engine, guards, mpesa.SimulatedDarajaGateway{}, webhookSecret)
 
 	r := chi.NewRouter()
@@ -504,6 +507,15 @@ func main() {
 		writeJSON(w, code, rep)
 	})
 
+	r.Get("/v1/admin/outbox/stats", func(w http.ResponseWriter, r *http.Request) {
+		st, err := outboxRelay.GetStats(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
 	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		var txTotal, usersTotal, revenueMinor int64
 		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM ledger_transactions`).Scan(&txTotal)
@@ -538,7 +550,7 @@ korapay_platform_revenue_minor %d
 	}
 
 	go func() {
-		log.Printf("wallet-core v0.3.0 listening on :%s", port)
+		log.Printf("wallet-core v1.1.0 listening on :%s", port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
