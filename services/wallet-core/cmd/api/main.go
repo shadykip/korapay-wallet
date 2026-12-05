@@ -19,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/guardrails"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/ledger"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/merchant"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/mpesa"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/transfer"
 )
@@ -48,6 +49,7 @@ func main() {
 	engine := ledger.NewEngine(pool)
 	guards := guardrails.New(pool, rdb)
 	svc := transfer.NewService(pool, engine, guards)
+	merchantSvc := merchant.NewService(pool, engine, guards)
 	mpesaSvc := mpesa.NewService(pool, engine, guards, mpesa.SimulatedDarajaGateway{}, webhookSecret)
 
 	r := chi.NewRouter()
@@ -255,6 +257,131 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, rec)
+	})
+
+
+	// Merchant Till/Paybill Registration, Checkout & Dispute Escrow
+	r.Post("/v1/merchants", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			OwnerUserID       string `json:"owner_user_id"`
+			BusinessName      string `json:"business_name"`
+			TillNumber        string `json:"till_number"`
+			PaybillNumber     string `json:"paybill_number"`
+			RequireAccountRef bool   `json:"require_account_ref"`
+			MDRBps            int    `json:"mdr_bps"`
+			EscrowEnabled     bool   `json:"escrow_enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		ownerID, err := uuid.Parse(req.OwnerUserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid owner_user_id"})
+			return
+		}
+		m, err := merchantSvc.RegisterMerchant(r.Context(), merchant.RegisterMerchantInput{
+			OwnerUserID:       ownerID,
+			BusinessName:      req.BusinessName,
+			TillNumber:        req.TillNumber,
+			PaybillNumber:     req.PaybillNumber,
+			RequireAccountRef: req.RequireAccountRef,
+			MDRBps:            req.MDRBps,
+			EscrowEnabled:     req.EscrowEnabled,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, m)
+	})
+
+	r.Post("/v1/merchants/checkout", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IdempotencyKey   string `json:"idempotency_key"`
+			CustomerUserID   string `json:"customer_user_id"`
+			Identifier       string `json:"identifier"`
+			RailChannel      string `json:"rail_channel"`
+			AccountReference string `json:"account_reference"`
+			AmountMinor      int64  `json:"amount_minor"`
+			UseEscrow        bool   `json:"use_escrow"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		custID, err := uuid.Parse(req.CustomerUserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid customer_user_id"})
+			return
+		}
+		order, err := merchantSvc.Checkout(r.Context(), merchant.CheckoutInput{
+			IdempotencyKey:   req.IdempotencyKey,
+			CustomerUserID:   custID,
+			Identifier:       req.Identifier,
+			RailChannel:      req.RailChannel,
+			AccountReference: req.AccountReference,
+			AmountMinor:      req.AmountMinor,
+			UseEscrow:        req.UseEscrow,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, merchant.ErrMerchantNotFound):
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			case errors.Is(err, ledger.ErrInsufficientFunds), errors.Is(err, guardrails.ErrLimitExceeded):
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			}
+			return
+		}
+		writeJSON(w, http.StatusCreated, order)
+	})
+
+	r.Post("/v1/merchants/orders/{id}/dispute", func(w http.ResponseWriter, r *http.Request) {
+		orderID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid order id"})
+			return
+		}
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		order, err := merchantSvc.DisputeOrder(r.Context(), orderID, req.Reason)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, order)
+	})
+
+	r.Post("/v1/merchants/orders/{id}/release", func(w http.ResponseWriter, r *http.Request) {
+		orderID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid order id"})
+			return
+		}
+		order, err := merchantSvc.ReleaseEscrow(r.Context(), orderID)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, order)
+	})
+
+	r.Post("/v1/merchants/orders/{id}/refund", func(w http.ResponseWriter, r *http.Request) {
+		orderID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid order id"})
+			return
+		}
+		order, err := merchantSvc.RefundEscrow(r.Context(), orderID)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, order)
 	})
 
 	r.Get("/v1/ledger/verify", func(w http.ResponseWriter, r *http.Request) {
