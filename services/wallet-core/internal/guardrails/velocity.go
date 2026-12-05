@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	TierUnverified int16 = 0
-	TierBasicID    int16 = 1
-	TierFullKYC    int16 = 2
-	TierMerchant   int16 = 3
+	TierUnverified int16 = 1
+	TierBasicID    int16 = 2
+	TierFullKYC    int16 = 3
+	TierMerchant   int16 = 4
 )
 
 var (
