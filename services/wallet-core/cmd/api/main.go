@@ -155,8 +155,6 @@ func main() {
 				errors.Is(err, guardrails.ErrKYCDailyTxCountLimit),
 				errors.Is(err, guardrails.ErrRecipientBalanceCapHit):
 				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
-			case errors.Is(err, ledger.ErrIdempotencyConflict):
-				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			default:
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			}
@@ -260,12 +258,12 @@ func main() {
 	})
 
 	r.Get("/v1/ledger/verify", func(w http.ResponseWriter, r *http.Request) {
-		ok, checked, err := ledger.VerifyHashChain(r.Context(), pool)
+		res, err := engine.VerifyHashChain(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"valid": false, "error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"valid": ok, "transactions_verified": checked})
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	srv := &http.Server{

@@ -134,8 +134,8 @@ func TestMpesaSTKPushesAndTwoPhaseB2CSettlement(t *testing.T) {
 		t.Fatalf("expected final AVAILABLE=800000 HELD=0, got %+v", finalProfile.BalancesKES)
 	}
 
-	valid, count, err := ledger.VerifyHashChain(ctx, pool)
-	if err != nil || !valid {
-		t.Fatalf("ledger hash chain invalid after M-Pesa rails: valid=%v count=%d err=%v", valid, count, err)
+	verifyRes, err := engine.VerifyHashChain(ctx)
+	if err != nil || !verifyRes.Valid {
+		t.Fatalf("ledger hash chain invalid after M-Pesa rails: res=%+v err=%v", verifyRes, err)
 	}
 }
