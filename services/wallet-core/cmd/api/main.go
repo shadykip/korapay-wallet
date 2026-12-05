@@ -328,7 +328,11 @@ func main() {
 			switch {
 			case errors.Is(err, merchant.ErrMerchantNotFound):
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			case errors.Is(err, ledger.ErrInsufficientFunds), errors.Is(err, guardrails.ErrLimitExceeded):
+			case errors.Is(err, ledger.ErrInsufficientFunds),
+				errors.Is(err, guardrails.ErrKYCSingleTxExceeded),
+				errors.Is(err, guardrails.ErrKYCDailyVelocityLimit),
+				errors.Is(err, guardrails.ErrKYCDailyTxCountLimit),
+				errors.Is(err, guardrails.ErrRecipientBalanceCapHit):
 				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 			default:
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

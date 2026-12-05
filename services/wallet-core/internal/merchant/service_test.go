@@ -50,7 +50,7 @@ func TestMerchantTillPaybillSplitsAndDisputeEscrow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create customer: %v", err)
 	}
-	if _, err := walletSvc.SetUserKYCTier(ctx, customer.UserID, 2); err != nil {
+	if err := guards.UpdateUserKYCTier(ctx, customer.UserID, 2); err != nil {
 		t.Fatalf("set customer kyc tier: %v", err)
 	}
 
