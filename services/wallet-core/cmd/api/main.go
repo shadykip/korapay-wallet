@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -52,10 +53,6 @@ func main() {
 	guards := guardrails.New(pool, rdb)
 	svc := transfer.NewService(pool, engine, guards)
 	merchantSvc := merchant.NewService(pool, engine, guards)
-	savingsSvc := savings.NewService(pool, engine)
-	auditor := reconcile.NewAuditor(pool, engine)
-	savingsSvc := savings.NewService(pool, engine)
-	auditor := reconcile.NewAuditor(pool, engine)
 	savingsSvc := savings.NewService(pool, engine)
 	auditor := reconcile.NewAuditor(pool, engine)
 	mpesaSvc := mpesa.NewService(pool, engine, guards, mpesa.SimulatedDarajaGateway{}, webhookSecret)
