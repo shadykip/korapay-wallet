@@ -2,6 +2,7 @@ package transfer_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -11,26 +12,33 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/guardrails"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/ledger"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/transfer"
 )
 
-func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
+func setupTestEnv(t *testing.T) (context.Context, *pgxpool.Pool, *redis.Client, *ledger.Engine, *transfer.Service) {
+	t.Helper()
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = "postgres://korapay:korapay_secret@127.0.0.1:5433/korapay_wallet?sslmode=disable"
 	}
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "127.0.0.1:6385"
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
+	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		t.Fatalf("connect postgres: %v", err)
 	}
-	defer pool.Close()
+	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Fatalf("connect redis: %v", err)
+	}
 
-	// Clean transactional state for a deterministic run while keeping system accounts
 	_, err = pool.Exec(ctx, `
 		TRUNCATE TABLE ledger_entries, ledger_transactions, users RESTART IDENTITY CASCADE;
 		DELETE FROM sub_accounts WHERE owner_type = 'USER';
@@ -39,11 +47,25 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reset tables: %v", err)
 	}
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatalf("flush redis: %v", err)
+	}
+
+	t.Cleanup(func() {
+		rdb.Close()
+		pool.Close()
+	})
 
 	engine := ledger.NewEngine(pool)
-	svc := transfer.NewService(pool, engine)
+	guards := guardrails.New(pool, rdb)
+	svc := transfer.NewService(pool, engine, guards)
+	return ctx, pool, rdb, engine, svc
+}
 
-	const initialEach int64 = 500_000 // KES 5,000.00 each -> KES 10,000.00 total pool
+func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
+	ctx, pool, _, engine, svc := setupTestEnv(t)
+
+	const initialEach int64 = 500_000
 	alice, err := svc.CreateUserWithBuckets(ctx, "+254700000001", "Alice Wanjiku", initialEach)
 	if err != nil {
 		t.Fatalf("create alice: %v", err)
@@ -53,7 +75,14 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 		t.Fatalf("create bob: %v", err)
 	}
 
-	// 1. Verify idempotency replay returns same transaction without double-debiting
+	// Upgrade to TIER_2_FULL_KYC (100 tx/day) so 50 outbound tx/user aren't capped by TIER_1's 25 tx/day limit
+	if _, err := svc.UpdateKYCTier(ctx, alice.UserID, "TIER_2_FULL_KYC"); err != nil {
+		t.Fatalf("upgrade alice kyc: %v", err)
+	}
+	if _, err := svc.UpdateKYCTier(ctx, bob.UserID, "TIER_2_FULL_KYC"); err != nil {
+		t.Fatalf("upgrade bob kyc: %v", err)
+	}
+
 	idemKey := "idem-replay-" + uuid.NewString()
 	firstTx, err := svc.TransferP2P(ctx, idemKey, alice.UserID, bob.UserID, 10_000, "idempotency check")
 	if err != nil {
@@ -67,7 +96,6 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 		t.Fatalf("expected replayed tx %s, got %+v", firstTx.ID, replayTx)
 	}
 
-	// 2. Fire 100 concurrent bidirectional transfers (50 Alice->Bob, 50 Bob->Alice)
 	const workers = 100
 	var wg sync.WaitGroup
 	var succeeded atomic.Int64
@@ -81,10 +109,10 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 			<-startBarrier
 
 			sender, receiver := alice.UserID, bob.UserID
-			amount := int64(2_500) // KES 25.00
+			amount := int64(2_500)
 			if idx%2 == 1 {
 				sender, receiver = bob.UserID, alice.UserID
-				amount = int64(1_500) // KES 15.00
+				amount = int64(1_500)
 			}
 
 			key := fmt.Sprintf("stress-%d-%s", idx, uuid.NewString())
@@ -107,9 +135,6 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 		t.Fatalf("expected %d succeeded transfers, got %d", workers, succeeded.Load())
 	}
 
-	// 3. Assert exact mathematical conservation of funds
-	// Alice: 500,000 - 10,000 (idem) - 50*2,500 + 50*1,500 = 440,000
-	// Bob:   500,000 + 10,000 (idem) + 50*2,500 - 50*1,500 = 560,000
 	aliceAfter, err := svc.GetWalletProfile(ctx, alice.UserID)
 	if err != nil {
 		t.Fatalf("fetch alice after: %v", err)
@@ -126,7 +151,6 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 		t.Fatalf("expected Bob AVAILABLE = 560000, got %d", bobAfter.BalancesKES["AVAILABLE"])
 	}
 
-	// 4. Verify global double-entry trial balance (SUM DEBIT == SUM CREDIT)
 	var totalDebit, totalCredit int64
 	err = pool.QueryRow(ctx, `
 		SELECT
@@ -141,12 +165,77 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 		t.Fatalf("global trial balance mismatch: debit=%d credit=%d", totalDebit, totalCredit)
 	}
 
-	// 5. Verify cryptographic SHA-256 hash chain from Genesis to Head
 	chainRes, err := engine.VerifyHashChain(ctx)
 	if err != nil {
 		t.Fatalf("verify hash chain: %v", err)
 	}
 	if !chainRes.Valid || chainRes.TransactionsCount != 103 {
-		t.Fatalf("expected valid hash chain of 103 txs (2 seeds + 1 idem + 100 stress), got %+v", chainRes)
+		t.Fatalf("expected valid hash chain of 103 txs, got %+v", chainRes)
+	}
+}
+
+func TestKYCTierAndConcurrentRedisVelocityGuardrails(t *testing.T) {
+	ctx, _, _, _, svc := setupTestEnv(t)
+
+	// Fund Alice with KES 25,000 (2,500,000 minor) but restrict her to TIER_0_UNVERIFIED
+	// TIER_0 limits: max single tx = 500,000 (KES 5k), max daily outbound = 1,000,000 (KES 10k), max 5 tx/day
+	alice, err := svc.CreateUserWithBuckets(ctx, "+254711000001", "Unverified Alice", 2_500_000)
+	if err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+	bob, err := svc.CreateUserWithBuckets(ctx, "+254711000002", "Merchant Bob", 0)
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+	if _, err := svc.UpdateKYCTier(ctx, alice.UserID, "TIER_0_UNVERIFIED"); err != nil {
+		t.Fatalf("set alice tier 0: %v", err)
+	}
+	if _, err := svc.UpdateKYCTier(ctx, bob.UserID, "TIER_3_MERCHANT"); err != nil {
+		t.Fatalf("set bob tier 3: %v", err)
+	}
+
+	// 1. Single-tx limit check: 600,000 > 500,000 must fail fast
+	_, err = svc.TransferP2P(ctx, "tier0-oversize-"+uuid.NewString(), alice.UserID, bob.UserID, 600_000, "too big")
+	if !errors.Is(err, guardrails.ErrKYCSingleTxExceeded) {
+		t.Fatalf("expected ErrKYCSingleTxExceeded, got %v", err)
+	}
+
+	// 2. Concurrent velocity race: fire 8 simultaneous transfers of 250,000 (KES 2,500) each.
+	// Daily cap is 1,000,000 (KES 10,000), so AT MOST 4 transfers may succeed and 4 MUST be blocked by Redis Lua.
+	const burst = 8
+	var wg sync.WaitGroup
+	var allowedCount, blockedCount atomic.Int64
+	barrier := make(chan struct{})
+
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-barrier
+			_, txErr := svc.TransferP2P(ctx, fmt.Sprintf("vel-burst-%d-%s", idx, uuid.NewString()), alice.UserID, bob.UserID, 250_000, "burst")
+			if txErr == nil {
+				allowedCount.Add(1)
+			} else if errors.Is(txErr, guardrails.ErrKYCDailyVelocityLimit) {
+				blockedCount.Add(1)
+			} else {
+				t.Errorf("unexpected error in burst worker %d: %v", idx, txErr)
+			}
+		}(i)
+	}
+
+	close(barrier)
+	wg.Wait()
+
+	if allowedCount.Load() != 4 || blockedCount.Load() != 4 {
+		t.Fatalf("expected exactly 4 allowed and 4 velocity-blocked transfers, got allowed=%d blocked=%d", allowedCount.Load(), blockedCount.Load())
+	}
+
+	// 3. Verify Alice's remaining balance is strictly 2,500,000 - 1,000,000 = 1,500,000
+	aliceAfter, err := svc.GetWalletProfile(ctx, alice.UserID)
+	if err != nil {
+		t.Fatalf("get alice profile: %v", err)
+	}
+	if aliceAfter.BalancesKES["AVAILABLE"] != 1_500_000 {
+		t.Fatalf("expected Alice AVAILABLE = 1500000, got %d", aliceAfter.BalancesKES["AVAILABLE"])
 	}
 }
