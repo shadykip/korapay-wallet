@@ -546,10 +546,11 @@ func main() {
 			return
 		}
 		merch, err := merchantSvc.RegisterMerchant(ctx, merchant.RegisterMerchantInput{
-			OwnerUserID:  mUser.UserID,
-			BusinessName: "Artcaffe Westlands",
-			TillNumber:   "99" + suffix,
-			MDRBps:       150,
+			OwnerUserID:   mUser.UserID,
+			BusinessName:  "Artcaffe Westlands",
+			TillNumber:    "99" + suffix,
+			MDRBps:        150,
+			EscrowEnabled: true,
 		})
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

@@ -114,7 +114,7 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <Sidebar activeTab={activeTab} onSelect={setActiveTab} />
+      <Sidebar activeTab={activeTab} onSelectTab={setActiveTab} />
       <Topbar
         activeTab={activeTab}
         loading={loading}
