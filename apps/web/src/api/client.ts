@@ -18,6 +18,31 @@ export async function triggerDemoTraffic(): Promise<void> {
   }
 }
 
+export async function resolveEscrowOrder(orderId: string, action: 'release' | 'refund'): Promise<void> {
+  const res = await fetch(`${API_BASE}/v1/merchants/orders/${orderId}/${action}`, { method: 'POST' });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Escrow ${action} failed (${res.status})`);
+  }
+}
+
+export async function breakSavingsPot(potId: string, userId: string, amountMinor: number): Promise<void> {
+  const res = await fetch(`${API_BASE}/v1/savings/pots/${potId}/withdraw`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      idempotency_key: `ui-break-${potId}-${Date.now()}`,
+      user_id: userId,
+      amount_minor: amountMinor,
+      force_break: true,
+    }),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `Savings withdrawal failed (${res.status})`);
+  }
+}
+
 export async function verifyHashChain(): Promise<{ valid: boolean; checked: number; error?: string }> {
   const res = await fetch(`${API_BASE}/v1/ledger/verify`);
   const data = await res.json();

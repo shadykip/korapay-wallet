@@ -78,6 +78,7 @@ func main() {
 		})
 	})
 	r.Use(middleware.Timeout(15 * time.Second))
+	r.Use(guardrails.RateLimitMiddleware(rdb, 120))
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := pool.Ping(r.Context()); err != nil {
@@ -568,6 +569,18 @@ func main() {
 			return
 		}
 
+		if _, err = merchantSvc.Checkout(ctx, merchant.CheckoutInput{
+			IdempotencyKey: "demo-escrow-" + suffix,
+			CustomerUserID: alice.UserID,
+			Identifier:     merch.TillNumber,
+			RailChannel:    "TILL",
+			AmountMinor:    50_000,
+			UseEscrow:      true,
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
 		lockTime := time.Now().Add(30 * 24 * time.Hour)
 		pot, err := savingsSvc.CreatePot(ctx, savings.CreatePotInput{
 			UserID:      bob.UserID,
@@ -676,12 +689,66 @@ func main() {
 			}
 		}
 
+		type escrowRow struct {
+			ID               string `json:"id"`
+			BusinessName     string `json:"business_name"`
+			GrossAmountMinor int64  `json:"gross_amount_minor"`
+			FeeAmountMinor   int64  `json:"fee_amount_minor"`
+			NetAmountMinor   int64  `json:"net_amount_minor"`
+			Status           string `json:"status"`
+			CreatedAt        string `json:"created_at"`
+		}
+		escrowOrders := make([]escrowRow, 0)
+		eRows, err := pool.Query(ctx, `
+			SELECT o.id::text, m.business_name, o.gross_amount_minor, o.fee_amount_minor, o.net_amount_minor, o.status, o.created_at::text
+			FROM merchant_orders o
+			JOIN merchants m ON m.id = o.merchant_id
+			ORDER BY o.created_at DESC LIMIT 20
+		`)
+		if err == nil {
+			defer eRows.Close()
+			for eRows.Next() {
+				var eo escrowRow
+				if eRows.Scan(&eo.ID, &eo.BusinessName, &eo.GrossAmountMinor, &eo.FeeAmountMinor, &eo.NetAmountMinor, &eo.Status, &eo.CreatedAt) == nil {
+					escrowOrders = append(escrowOrders, eo)
+				}
+			}
+		}
+
+		type potRow struct {
+			ID           string `json:"id"`
+			UserID       string `json:"user_id"`
+			Name         string `json:"name"`
+			TargetMinor  int64  `json:"target_minor"`
+			BalanceMinor int64  `json:"balance_minor"`
+			BreakFeeBps  int    `json:"break_fee_bps"`
+			Status       string `json:"status"`
+		}
+		potsList := make([]potRow, 0)
+		pRows, err := pool.Query(ctx, `
+			SELECT sp.id::text, sp.user_id::text, sp.name, sp.target_minor, COALESCE(sa.balance_minor, 0), sp.break_fee_bps, sp.status
+			FROM savings_pots sp
+			LEFT JOIN sub_accounts sa ON sa.user_id = sp.user_id AND sa.bucket = 'SAVINGS'
+			ORDER BY sp.created_at DESC LIMIT 20
+		`)
+		if err == nil {
+			defer pRows.Close()
+			for pRows.Next() {
+				var pr potRow
+				if pRows.Scan(&pr.ID, &pr.UserID, &pr.Name, &pr.TargetMinor, &pr.BalanceMinor, &pr.BreakFeeBps, &pr.Status) == nil {
+					potsList = append(potsList, pr)
+				}
+			}
+		}
+
 		outboxStats, _ := outboxRelay.GetStats(ctx)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"buckets_minor":       buckets,
 			"recent_transactions": txs,
 			"merchants":           merchantsList,
 			"webhook_deliveries":  deliveries,
+			"escrow_orders":       escrowOrders,
+			"savings_pots":        potsList,
 			"outbox":              outboxStats,
 		})
 	})

@@ -1,6 +1,4 @@
-export type NavTab = 'overview' | 'ledger' | 'merchants' | 'reconcile';
-
-export interface LedgerTransaction {
+export interface LedgerTx {
   id: string;
   seq_num: number;
   tx_type: string;
@@ -10,7 +8,7 @@ export interface LedgerTransaction {
   created_at: string;
 }
 
-export interface MerchantRecord {
+export interface MerchantSummary {
   id: string;
   business_name: string;
   till_number: string;
@@ -23,9 +21,29 @@ export interface WebhookDelivery {
   event_type: string;
   target_url: string;
   http_status: number;
-  status: 'DELIVERED' | 'FAILED' | 'SKIPPED';
+  status: string;
   attempts: number;
   created_at: string;
+}
+
+export interface EscrowOrder {
+  id: string;
+  business_name: string;
+  gross_amount_minor: number;
+  fee_amount_minor: number;
+  net_amount_minor: number;
+  status: string;
+  created_at: string;
+}
+
+export interface SavingsPotItem {
+  id: string;
+  user_id: string;
+  name: string;
+  target_minor: number;
+  balance_minor: number;
+  break_fee_bps: number;
+  status: string;
 }
 
 export interface OutboxStats {
@@ -37,19 +55,23 @@ export interface OutboxStats {
 
 export interface OpsOverview {
   buckets_minor: Record<string, number>;
-  recent_transactions: LedgerTransaction[];
-  merchants: MerchantRecord[];
+  recent_transactions: LedgerTx[];
+  merchants: MerchantSummary[];
   webhook_deliveries: WebhookDelivery[];
-  outbox: OutboxStats | null;
+  escrow_orders?: EscrowOrder[];
+  savings_pots?: SavingsPotItem[];
+  outbox: OutboxStats;
 }
 
 export interface ReconcileReport {
-  status?: string;
-  healthy?: boolean;
-  total_debits_minor?: number;
-  total_credits_minor?: number;
-  checked_transactions?: number;
-  checked_accounts?: number;
-  discrepancies?: string[];
-  [key: string]: unknown;
+  id: string;
+  status: string;
+  hash_chain_valid: boolean;
+  total_debits_minor: number;
+  total_credits_minor: number;
+  sub_account_sum_minor: number;
+  discrepancy_count: number;
+  notes?: string;
 }
+
+export type NavTab = 'overview' | 'ledger' | 'merchants' | 'reconcile';
