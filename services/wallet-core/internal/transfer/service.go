@@ -26,7 +26,7 @@ type UserWallet struct {
 	UserID      uuid.UUID        `json:"user_id"`
 	PhoneNumber string           `json:"phone_number"`
 	FullName    string           `json:"full_name"`
-	KYCTier     string           `json:"kyc_tier"`
+	KYCTier     int16            `json:"kyc_tier"`
 	BalancesKES map[string]int64 `json:"balances_kes_minor"`
 }
 
@@ -92,7 +92,7 @@ func (s *Service) CreateUserWithBuckets(ctx context.Context, phone, fullName str
 	return s.GetWalletProfile(ctx, userID)
 }
 
-func (s *Service) UpdateKYCTier(ctx context.Context, userID uuid.UUID, tier string) (*UserWallet, error) {
+func (s *Service) UpdateKYCTier(ctx context.Context, userID uuid.UUID, tier int16) (*UserWallet, error) {
 	if s.guards == nil {
 		return nil, fmt.Errorf("guardrails not configured")
 	}

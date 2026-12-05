@@ -12,30 +12,29 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const (
+	TierUnverified int16 = 0
+	TierBasicID    int16 = 1
+	TierFullKYC    int16 = 2
+	TierMerchant   int16 = 3
+)
+
 var (
-	ErrKYCSingleTxExceeded     = errors.New("amount exceeds single-transaction limit for user KYC tier")
-	ErrKYCDailyVelocityLimit   = errors.New("amount exceeds rolling 24h outbound velocity limit")
-	ErrKYCDailyTxCountLimit    = errors.New("daily outbound transaction count limit reached")
-	ErrRecipientBalanceCapHit  = errors.New("recipient wallet would exceed maximum KYC balance cap")
+	ErrKYCSingleTxExceeded    = errors.New("amount exceeds single-transaction limit for user KYC tier")
+	ErrKYCDailyVelocityLimit  = errors.New("amount exceeds rolling 24h outbound velocity limit")
+	ErrKYCDailyTxCountLimit   = errors.New("daily outbound transaction count limit reached")
+	ErrRecipientBalanceCapHit = errors.New("recipient wallet would exceed maximum KYC balance cap")
 )
 
 type TierPolicy struct {
-	Tier                  string
+	Tier                  int16
+	TierName              string
 	MaxSingleTxMinor      int64
 	MaxDailyOutboundMinor int64
 	MaxWalletBalanceMinor int64
 	MaxDailyTxCount       int
 }
 
-// slidingWindowScript atomically prunes expired 24h entries, sums active outbound
-// volume + count, and reserves the new transfer if within tier limits.
-// KEYS[1] = velocity zset key (korapay:vel:24h:{userID})
-// ARGV[1] = nowMs
-// ARGV[2] = windowMs (86400000)
-// ARGV[3] = amountMinor
-// ARGV[4] = maxDailyOutboundMinor
-// ARGV[5] = maxDailyTxCount
-// ARGV[6] = uniqueMember ("<reservationID>:<amountMinor>")
 var slidingWindowScript = redis.NewScript(`
 local key = KEYS[1]
 local now_ms = tonumber(ARGV[1])
@@ -88,7 +87,7 @@ func (g *Guardrails) GetUserPolicy(ctx context.Context, userID uuid.UUID) (TierP
 	var p TierPolicy
 	var availableBal int64
 	err := g.pool.QueryRow(ctx, `
-		SELECT l.tier, l.max_single_tx_minor, l.max_daily_outbound_minor,
+		SELECT l.tier, l.tier_name, l.max_single_tx_minor, l.max_daily_outbound_minor,
 		       l.max_wallet_balance_minor, l.max_daily_tx_count,
 		       COALESCE(sa.balance_minor, 0)
 		FROM users u
@@ -98,6 +97,7 @@ func (g *Guardrails) GetUserPolicy(ctx context.Context, userID uuid.UUID) (TierP
 		WHERE u.id = $1
 	`, userID).Scan(
 		&p.Tier,
+		&p.TierName,
 		&p.MaxSingleTxMinor,
 		&p.MaxDailyOutboundMinor,
 		&p.MaxWalletBalanceMinor,
@@ -107,7 +107,7 @@ func (g *Guardrails) GetUserPolicy(ctx context.Context, userID uuid.UUID) (TierP
 	return p, availableBal, err
 }
 
-func (g *Guardrails) UpdateUserKYCTier(ctx context.Context, userID uuid.UUID, tier string) error {
+func (g *Guardrails) UpdateUserKYCTier(ctx context.Context, userID uuid.UUID, tier int16) error {
 	ct, err := g.pool.Exec(ctx, `UPDATE users SET kyc_tier = $2 WHERE id = $1`, userID, tier)
 	if err != nil {
 		return err
@@ -118,8 +118,6 @@ func (g *Guardrails) UpdateUserKYCTier(ctx context.Context, userID uuid.UUID, ti
 	return nil
 }
 
-// CheckAndReserveTransfer enforces sender single-tx & 24h sliding-window limits and recipient balance cap.
-// Returns a releaseFunc that rolls back the Redis velocity reservation if the DB ledger post fails.
 func (g *Guardrails) CheckAndReserveTransfer(
 	ctx context.Context,
 	senderID, recipientID uuid.UUID,
@@ -131,7 +129,7 @@ func (g *Guardrails) CheckAndReserveTransfer(
 		return nil, fmt.Errorf("load sender KYC policy: %w", err)
 	}
 	if amountMinor > senderPolicy.MaxSingleTxMinor {
-		return nil, fmt.Errorf("%w: %d > %d (%s)", ErrKYCSingleTxExceeded, amountMinor, senderPolicy.MaxSingleTxMinor, senderPolicy.Tier)
+		return nil, fmt.Errorf("%w: %d > %d (%s)", ErrKYCSingleTxExceeded, amountMinor, senderPolicy.MaxSingleTxMinor, senderPolicy.TierName)
 	}
 
 	recipPolicy, recipAvail, err := g.GetUserPolicy(ctx, recipientID)
@@ -139,7 +137,7 @@ func (g *Guardrails) CheckAndReserveTransfer(
 		return nil, fmt.Errorf("load recipient KYC policy: %w", err)
 	}
 	if recipAvail+amountMinor > recipPolicy.MaxWalletBalanceMinor {
-		return nil, fmt.Errorf("%w: %d + %d > %d (%s)", ErrRecipientBalanceCapHit, recipAvail, amountMinor, recipPolicy.MaxWalletBalanceMinor, recipPolicy.Tier)
+		return nil, fmt.Errorf("%w: %d + %d > %d (%s)", ErrRecipientBalanceCapHit, recipAvail, amountMinor, recipPolicy.MaxWalletBalanceMinor, recipPolicy.TierName)
 	}
 
 	key := fmt.Sprintf("korapay:vel:24h:%s", senderID.String())
@@ -163,9 +161,9 @@ func (g *Guardrails) CheckAndReserveTransfer(
 	reason, _ := res[1].(string)
 	if allowed != 1 {
 		if reason == "COUNT_LIMIT" {
-			return nil, fmt.Errorf("%w: tier=%s max=%d", ErrKYCDailyTxCountLimit, senderPolicy.Tier, senderPolicy.MaxDailyTxCount)
+			return nil, fmt.Errorf("%w: tier=%s max=%d", ErrKYCDailyTxCountLimit, senderPolicy.TierName, senderPolicy.MaxDailyTxCount)
 		}
-		return nil, fmt.Errorf("%w: tier=%s max=%d", ErrKYCDailyVelocityLimit, senderPolicy.Tier, senderPolicy.MaxDailyOutboundMinor)
+		return nil, fmt.Errorf("%w: tier=%s max=%d", ErrKYCDailyVelocityLimit, senderPolicy.TierName, senderPolicy.MaxDailyOutboundMinor)
 	}
 
 	release := func() {

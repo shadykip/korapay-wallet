@@ -76,10 +76,10 @@ func TestBidirectionalP2PConcurrencyAndHashChain(t *testing.T) {
 	}
 
 	// Upgrade to TIER_2_FULL_KYC (100 tx/day) so 50 outbound tx/user aren't capped by TIER_1's 25 tx/day limit
-	if _, err := svc.UpdateKYCTier(ctx, alice.UserID, "TIER_2_FULL_KYC"); err != nil {
+	if _, err := svc.UpdateKYCTier(ctx, alice.UserID, guardrails.TierFullKYC); err != nil {
 		t.Fatalf("upgrade alice kyc: %v", err)
 	}
-	if _, err := svc.UpdateKYCTier(ctx, bob.UserID, "TIER_2_FULL_KYC"); err != nil {
+	if _, err := svc.UpdateKYCTier(ctx, bob.UserID, guardrails.TierFullKYC); err != nil {
 		t.Fatalf("upgrade bob kyc: %v", err)
 	}
 
@@ -187,10 +187,10 @@ func TestKYCTierAndConcurrentRedisVelocityGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}
-	if _, err := svc.UpdateKYCTier(ctx, alice.UserID, "TIER_0_UNVERIFIED"); err != nil {
+	if _, err := svc.UpdateKYCTier(ctx, alice.UserID, guardrails.TierUnverified); err != nil {
 		t.Fatalf("set alice tier 0: %v", err)
 	}
-	if _, err := svc.UpdateKYCTier(ctx, bob.UserID, "TIER_3_MERCHANT"); err != nil {
+	if _, err := svc.UpdateKYCTier(ctx, bob.UserID, guardrails.TierMerchant); err != nil {
 		t.Fatalf("set bob tier 3: %v", err)
 	}
 
