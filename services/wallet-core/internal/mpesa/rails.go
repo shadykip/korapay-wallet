@@ -22,6 +22,7 @@ var (
 	ErrInvalidWebhookSignature = errors.New("invalid mpesa webhook signature")
 	ErrRailRequestNotFound     = errors.New("mpesa rail request not found")
 	ErrInvalidPhoneE164        = errors.New("phone_e164 must be a valid Kenyan E.164 number (+254...)")
+	ErrInvalidAmount           = errors.New("amount must be positive")
 )
 
 type RailType string
@@ -146,7 +147,7 @@ func validateKenyanPhone(phone string) error {
 
 func (s *Service) InitiateSTKPush(ctx context.Context, idempotencyKey string, userID uuid.UUID, phoneE164 string, amountMinor int64) (*RailRecord, error) {
 	if amountMinor <= 0 {
-		return nil, ledger.ErrNonPositiveAmount
+		return nil, ErrInvalidAmount
 	}
 	if err := validateKenyanPhone(phoneE164); err != nil {
 		return nil, err
@@ -199,7 +200,7 @@ func (s *Service) InitiateSTKPush(ctx context.Context, idempotencyKey string, us
 
 func (s *Service) InitiateB2CWithdrawal(ctx context.Context, idempotencyKey string, userID uuid.UUID, phoneE164 string, amountMinor int64) (*RailRecord, error) {
 	if amountMinor <= 0 {
-		return nil, ledger.ErrNonPositiveAmount
+		return nil, ErrInvalidAmount
 	}
 	if err := validateKenyanPhone(phoneE164); err != nil {
 		return nil, err
