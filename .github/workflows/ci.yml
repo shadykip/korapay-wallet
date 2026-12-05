@@ -1,0 +1,90 @@
+name: KoraPay CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-services:
+    name: Go Services (-race + PG17 + Redis8)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: korapay
+          POSTGRES_PASSWORD: korapay_secret
+          POSTGRES_DB: korapay_wallet
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U korapay -d korapay_wallet"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: |
+            services/wallet-core/go.sum
+            services/webhook-dispatcher/go.sum
+
+      - name: Apply PostgreSQL Migrations
+        env:
+          PGPASSWORD: korapay_secret
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          for f in $(ls migrations/*.sql | sort); do
+            echo "Applying $f"
+            psql -h 127.0.0.1 -U korapay -d korapay_wallet -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Test wallet-core (-race)
+        working-directory: services/wallet-core
+        env:
+          TEST_DATABASE_URL: postgres://korapay:korapay_secret@127.0.0.1:5432/korapay_wallet?sslmode=disable
+          TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: |
+          GOTOOLCHAIN=auto go test -p 1 -count=1 -race ./...
+          GOTOOLCHAIN=auto go build -o /tmp/wallet-core ./cmd/api
+
+      - name: Test webhook-dispatcher (-race)
+        working-directory: services/webhook-dispatcher
+        env:
+          TEST_DATABASE_URL: postgres://korapay:korapay_secret@127.0.0.1:5432/korapay_wallet?sslmode=disable
+          TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: |
+          GOTOOLCHAIN=auto go test -p 1 -count=1 -race ./...
+          GOTOOLCHAIN=auto go build -o /tmp/webhook-dispatcher ./cmd/worker
+
+  web-console:
+    name: Operations Console (TypeScript + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Type-check and build
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
