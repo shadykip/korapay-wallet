@@ -535,6 +535,17 @@ func (s *Service) lookupSystemBucket(ctx context.Context, bucket, currency strin
 		WHERE user_id IS NULL AND owner_type = 'SYSTEM' AND bucket = $1 AND currency = $2
 	`, bucket, currency).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO sub_accounts (user_id, owner_type, bucket, currency, balance_minor)
+			VALUES (NULL, 'SYSTEM', $1, $2, 0)
+			ON CONFLICT DO NOTHING
+		`, bucket, currency)
+		err = s.pool.QueryRow(ctx, `
+			SELECT id FROM sub_accounts
+			WHERE user_id IS NULL AND owner_type = 'SYSTEM' AND bucket = $1 AND currency = $2
+		`, bucket, currency).Scan(&id)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, ledger.ErrAccountNotFound
 	}
 	return id, err
