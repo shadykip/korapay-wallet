@@ -54,13 +54,14 @@ func TestTransactionalOutboxAtomicCaptureAndRedisStreamDrain(t *testing.T) {
 		t.Fatalf("create receiver: %v", err)
 	}
 
-	txRec, err := walletSvc.TransferP2P(ctx, transfer.P2PRequest{
-		IdempotencyKey: "outbox-p2p-" + suffix,
-		FromUserID:     sender.UserID,
-		ToUserID:       receiver.UserID,
-		AmountMinor:    125_000,
-		Reference:      "Dinner split",
-	})
+	txRec, err := walletSvc.TransferP2P(
+		ctx,
+		"outbox-p2p-"+suffix,
+		sender.UserID,
+		receiver.UserID,
+		125_000,
+		"Dinner split",
+	)
 	if err != nil {
 		t.Fatalf("p2p transfer: %v", err)
 	}

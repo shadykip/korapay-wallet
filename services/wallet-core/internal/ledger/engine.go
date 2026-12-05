@@ -225,6 +225,26 @@ func (e *Engine) PostTransaction(ctx context.Context, in PostTransactionInput) (
 		}
 	}
 
+	payloadBytes, err := json.Marshal(map[string]any{
+		"tx_id":       rec.ID.String(),
+		"tx_type":     rec.TxType,
+		"reference":   rec.Reference,
+		"tx_hash":     rec.TxHash,
+		"metadata":    in.Metadata,
+		"occurred_at": rec.CreatedAt.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal outbox payload: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ledger_outbox (tx_id, seq_num, tx_type, reference, payload)
+		SELECT id, seq_num, tx_type, reference, $2::jsonb
+		FROM ledger_transactions
+		WHERE id = $1
+	`, rec.ID, string(payloadBytes)); err != nil {
+		return nil, fmt.Errorf("insert ledger_outbox: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit ledger tx: %w", err)
 	}
