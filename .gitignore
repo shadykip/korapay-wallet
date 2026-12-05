@@ -10,3 +10,9 @@ bin/
 **/dist/
 **/bin/
 .vite/
+
+# Frontend & compiled binaries
+**/node_modules/
+**/dist/
+**/bin/
+.vite/
