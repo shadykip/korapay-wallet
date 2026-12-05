@@ -20,3 +20,18 @@ CREATE TABLE IF NOT EXISTS mpesa_rail_requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mpesa_rail_user_created ON mpesa_rail_requests (user_id, created_at DESC);
+
+ALTER TABLE ledger_transactions DROP CONSTRAINT IF EXISTS ledger_transactions_tx_type_check;
+ALTER TABLE ledger_transactions ADD CONSTRAINT ledger_transactions_tx_type_check CHECK (
+    tx_type IN (
+        'TOPUP_MPESA',
+        'WITHDRAWAL_MPESA',
+        'B2C_HOLD',
+        'B2C_HOLD_REVERSAL',
+        'P2P_TRANSFER',
+        'HOLD_ENCUMBRANCE',
+        'HOLD_CAPTURE',
+        'HOLD_RELEASE',
+        'SAVINGS_SWEEP'
+    )
+);
