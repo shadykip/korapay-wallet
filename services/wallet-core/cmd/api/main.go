@@ -87,6 +87,7 @@ func main() {
 
 	r.Post("/v1/wallets", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			PhoneE164           string `json:"phone_e164"`
 			PhoneNumber         string `json:"phone_number"`
 			FullName            string `json:"full_name"`
 			InitialDepositMinor int64  `json:"initial_deposit_minor"`
@@ -95,7 +96,11 @@ func main() {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json payload"})
 			return
 		}
-		wallet, err := svc.CreateUserWithBuckets(r.Context(), req.PhoneNumber, req.FullName, req.InitialDepositMinor)
+		phone := req.PhoneE164
+		if phone == "" {
+			phone = req.PhoneNumber
+		}
+		wallet, err := svc.CreateUserWithBuckets(r.Context(), phone, req.FullName, req.InitialDepositMinor)
 		if err != nil {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 			return
