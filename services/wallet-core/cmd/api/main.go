@@ -523,23 +523,23 @@ func main() {
 		ctx := r.Context()
 		suffix := fmt.Sprintf("%06d", time.Now().UnixNano()%1_000_000)
 
-		alice, err := walletSvc.CreateUserWithBuckets(ctx, "+254791"+suffix, "Amina Mwangi", 250_000)
+		alice, err := svc.CreateUserWithBuckets(ctx, "+254791"+suffix, "Amina Mwangi", 250_000)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		bob, err := walletSvc.CreateUserWithBuckets(ctx, "+254792"+suffix, "Kevin Kiprop", 100_000)
+		bob, err := svc.CreateUserWithBuckets(ctx, "+254792"+suffix, "Kevin Kiprop", 100_000)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 
-		if _, err = walletSvc.TransferP2P(ctx, "demo-p2p-"+suffix, alice.UserID, bob.UserID, 45_000, "Coffee & Lunch"); err != nil {
+		if _, err = svc.TransferP2P(ctx, "demo-p2p-"+suffix, alice.UserID, bob.UserID, 45_000, "Coffee & Lunch"); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 
-		mUser, err := walletSvc.CreateUserWithBuckets(ctx, "+254793"+suffix, "Artcaffe Westlands", 0)
+		mUser, err := svc.CreateUserWithBuckets(ctx, "+254793"+suffix, "Artcaffe Westlands", 0)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
