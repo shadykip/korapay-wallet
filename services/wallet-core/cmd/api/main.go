@@ -110,13 +110,13 @@ func main() {
 			return
 		}
 		var req struct {
-			KYCTier string `json:"kyc_tier"`
+			KYCTier *int16 `json:"kyc_tier"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.KYCTier == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kyc_tier is required"})
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.KYCTier == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kyc_tier (0..3) is required"})
 			return
 		}
-		wallet, err := svc.UpdateKYCTier(r.Context(), uid, req.KYCTier)
+		wallet, err := svc.UpdateKYCTier(r.Context(), uid, *req.KYCTier)
 		if err != nil {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 			return
