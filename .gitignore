@@ -4,3 +4,9 @@ bin/
 *.test
 *.out
 .DS_Store
+
+# Frontend & compiled binaries
+**/node_modules/
+**/dist/
+**/bin/
+.vite/
