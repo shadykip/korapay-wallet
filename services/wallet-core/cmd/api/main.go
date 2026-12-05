@@ -20,6 +20,12 @@ import (
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/guardrails"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/ledger"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/merchant"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/reconcile"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/savings"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/reconcile"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/savings"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/reconcile"
+	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/savings"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/mpesa"
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/transfer"
 )
@@ -50,6 +56,12 @@ func main() {
 	guards := guardrails.New(pool, rdb)
 	svc := transfer.NewService(pool, engine, guards)
 	merchantSvc := merchant.NewService(pool, engine, guards)
+	savingsSvc := savings.NewService(pool, engine)
+	auditor := reconcile.NewAuditor(pool, engine)
+	savingsSvc := savings.NewService(pool, engine)
+	auditor := reconcile.NewAuditor(pool, engine)
+	savingsSvc := savings.NewService(pool, engine)
+	auditor := reconcile.NewAuditor(pool, engine)
 	mpesaSvc := mpesa.NewService(pool, engine, guards, mpesa.SimulatedDarajaGateway{}, webhookSecret)
 
 	r := chi.NewRouter()
@@ -386,6 +398,399 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, order)
+	})
+
+
+	// Savings Pots & Goal Locks
+	r.Post("/v1/savings/pots", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UserID      string  `json:"user_id"`
+			Name        string  `json:"name"`
+			TargetMinor int64   `json:"target_minor"`
+			LockUntil   *string `json:"lock_until"`
+			BreakFeeBps int     `json:"break_fee_bps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		var lockTime *time.Time
+		if req.LockUntil != nil && *req.LockUntil != "" {
+			parsed, err := time.Parse(time.RFC3339, *req.LockUntil)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lock_until must be RFC3339"})
+				return
+			}
+			lockTime = &parsed
+		}
+		pot, err := savingsSvc.CreatePot(r.Context(), savings.CreatePotInput{
+			UserID:      uid,
+			Name:        req.Name,
+			TargetMinor: req.TargetMinor,
+			LockUntil:   lockTime,
+			BreakFeeBps: req.BreakFeeBps,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, pot)
+	})
+
+	r.Post("/v1/savings/pots/{id}/deposit", func(w http.ResponseWriter, r *http.Request) {
+		potID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pot id"})
+			return
+		}
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			UserID         string `json:"user_id"`
+			AmountMinor    int64  `json:"amount_minor"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		pot, err := savingsSvc.DepositToPot(r.Context(), req.IdempotencyKey, uid, potID, req.AmountMinor)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, pot)
+	})
+
+	r.Post("/v1/savings/pots/{id}/withdraw", func(w http.ResponseWriter, r *http.Request) {
+		potID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pot id"})
+			return
+		}
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			UserID         string `json:"user_id"`
+			AmountMinor    int64  `json:"amount_minor"`
+			ForceBreak     bool   `json:"force_break"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		pot, penalty, err := savingsSvc.WithdrawFromPot(r.Context(), req.IdempotencyKey, uid, potID, req.AmountMinor, req.ForceBreak)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"pot": pot, "penalty_minor": penalty})
+	})
+
+	// Three-Way Ledger Reconciliation & Prometheus Metrics
+	r.Post("/v1/admin/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := auditor.RunFullAudit(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		code := http.StatusOK
+		if rep.Status != "HEALTHY" {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, rep)
+	})
+
+	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var txTotal, usersTotal, revenueMinor int64
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM ledger_transactions`).Scan(&txTotal)
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM users`).Scan(&usersTotal)
+		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(balance_minor, 0) FROM sub_accounts WHERE owner_type = SYSTEM AND bucket = PLATFORM_REVENUE`).Scan(&revenueMinor)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = fmt.Fprintf(w, "# HELP korapay_ledger_transactions_total Total immutable hash-chained ledger transactions
+# TYPE korapay_ledger_transactions_total counter
+korapay_ledger_transactions_total %d
+# HELP korapay_users_total Total registered wallet users
+# TYPE korapay_users_total gauge
+korapay_users_total %d
+# HELP korapay_platform_revenue_minor Cumulative platform revenue in KES minor units
+# TYPE korapay_platform_revenue_minor counter
+korapay_platform_revenue_minor %d
+", txTotal, usersTotal, revenueMinor)
+	})
+
+
+	// Savings Pots & Goal Locks
+	r.Post("/v1/savings/pots", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UserID      string  `json:"user_id"`
+			Name        string  `json:"name"`
+			TargetMinor int64   `json:"target_minor"`
+			LockUntil   *string `json:"lock_until"`
+			BreakFeeBps int     `json:"break_fee_bps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		var lockTime *time.Time
+		if req.LockUntil != nil && *req.LockUntil != "" {
+			parsed, err := time.Parse(time.RFC3339, *req.LockUntil)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lock_until must be RFC3339"})
+				return
+			}
+			lockTime = &parsed
+		}
+		pot, err := savingsSvc.CreatePot(r.Context(), savings.CreatePotInput{
+			UserID:      uid,
+			Name:        req.Name,
+			TargetMinor: req.TargetMinor,
+			LockUntil:   lockTime,
+			BreakFeeBps: req.BreakFeeBps,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, pot)
+	})
+
+	r.Post("/v1/savings/pots/{id}/deposit", func(w http.ResponseWriter, r *http.Request) {
+		potID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pot id"})
+			return
+		}
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			UserID         string `json:"user_id"`
+			AmountMinor    int64  `json:"amount_minor"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		pot, err := savingsSvc.DepositToPot(r.Context(), req.IdempotencyKey, uid, potID, req.AmountMinor)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, pot)
+	})
+
+	r.Post("/v1/savings/pots/{id}/withdraw", func(w http.ResponseWriter, r *http.Request) {
+		potID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pot id"})
+			return
+		}
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			UserID         string `json:"user_id"`
+			AmountMinor    int64  `json:"amount_minor"`
+			ForceBreak     bool   `json:"force_break"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		pot, penalty, err := savingsSvc.WithdrawFromPot(r.Context(), req.IdempotencyKey, uid, potID, req.AmountMinor, req.ForceBreak)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"pot": pot, "penalty_minor": penalty})
+	})
+
+	// Three-Way Ledger Reconciliation & Prometheus Metrics
+	r.Post("/v1/admin/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := auditor.RunFullAudit(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		code := http.StatusOK
+		if rep.Status != "HEALTHY" {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, rep)
+	})
+
+	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var txTotal, usersTotal, revenueMinor int64
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM ledger_transactions`).Scan(&txTotal)
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM users`).Scan(&usersTotal)
+		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(balance_minor, 0) FROM sub_accounts WHERE owner_type = SYSTEM AND bucket = PLATFORM_REVENUE`).Scan(&revenueMinor)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = fmt.Fprintf(w, "# HELP korapay_ledger_transactions_total Total immutable hash-chained ledger transactions
+# TYPE korapay_ledger_transactions_total counter
+korapay_ledger_transactions_total %d
+# HELP korapay_users_total Total registered wallet users
+# TYPE korapay_users_total gauge
+korapay_users_total %d
+# HELP korapay_platform_revenue_minor Cumulative platform revenue in KES minor units
+# TYPE korapay_platform_revenue_minor counter
+korapay_platform_revenue_minor %d
+", txTotal, usersTotal, revenueMinor)
+	})
+
+
+	// Savings Pots & Goal Locks
+	r.Post("/v1/savings/pots", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UserID      string  `json:"user_id"`
+			Name        string  `json:"name"`
+			TargetMinor int64   `json:"target_minor"`
+			LockUntil   *string `json:"lock_until"`
+			BreakFeeBps int     `json:"break_fee_bps"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		var lockTime *time.Time
+		if req.LockUntil != nil && *req.LockUntil != "" {
+			parsed, err := time.Parse(time.RFC3339, *req.LockUntil)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lock_until must be RFC3339"})
+				return
+			}
+			lockTime = &parsed
+		}
+		pot, err := savingsSvc.CreatePot(r.Context(), savings.CreatePotInput{
+			UserID:      uid,
+			Name:        req.Name,
+			TargetMinor: req.TargetMinor,
+			LockUntil:   lockTime,
+			BreakFeeBps: req.BreakFeeBps,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, pot)
+	})
+
+	r.Post("/v1/savings/pots/{id}/deposit", func(w http.ResponseWriter, r *http.Request) {
+		potID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pot id"})
+			return
+		}
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			UserID         string `json:"user_id"`
+			AmountMinor    int64  `json:"amount_minor"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		pot, err := savingsSvc.DepositToPot(r.Context(), req.IdempotencyKey, uid, potID, req.AmountMinor)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, pot)
+	})
+
+	r.Post("/v1/savings/pots/{id}/withdraw", func(w http.ResponseWriter, r *http.Request) {
+		potID, err := uuid.Parse(chi.URLParam(r, "id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid pot id"})
+			return
+		}
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			UserID         string `json:"user_id"`
+			AmountMinor    int64  `json:"amount_minor"`
+			ForceBreak     bool   `json:"force_break"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+			return
+		}
+		uid, err := uuid.Parse(req.UserID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid user_id"})
+			return
+		}
+		pot, penalty, err := savingsSvc.WithdrawFromPot(r.Context(), req.IdempotencyKey, uid, potID, req.AmountMinor, req.ForceBreak)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"pot": pot, "penalty_minor": penalty})
+	})
+
+	// Three-Way Ledger Reconciliation & Prometheus Metrics
+	r.Post("/v1/admin/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		rep, err := auditor.RunFullAudit(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		code := http.StatusOK
+		if rep.Status != "HEALTHY" {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, rep)
+	})
+
+	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var txTotal, usersTotal, revenueMinor int64
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM ledger_transactions`).Scan(&txTotal)
+		_ = pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM users`).Scan(&usersTotal)
+		_ = pool.QueryRow(r.Context(), `SELECT COALESCE(balance_minor, 0) FROM sub_accounts WHERE owner_type = SYSTEM AND bucket = PLATFORM_REVENUE`).Scan(&revenueMinor)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = fmt.Fprintf(w, "# HELP korapay_ledger_transactions_total Total immutable hash-chained ledger transactions
+# TYPE korapay_ledger_transactions_total counter
+korapay_ledger_transactions_total %d
+# HELP korapay_users_total Total registered wallet users
+# TYPE korapay_users_total gauge
+korapay_users_total %d
+# HELP korapay_platform_revenue_minor Cumulative platform revenue in KES minor units
+# TYPE korapay_platform_revenue_minor counter
+korapay_platform_revenue_minor %d
+", txTotal, usersTotal, revenueMinor)
 	})
 
 	r.Get("/v1/ledger/verify", func(w http.ResponseWriter, r *http.Request) {
