@@ -65,6 +65,18 @@ func main() {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	r.Use(middleware.Timeout(15 * time.Second))
 
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -507,6 +519,173 @@ func main() {
 		writeJSON(w, code, rep)
 	})
 
+	r.Post("/v1/ops/simulate-demo", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		suffix := fmt.Sprintf("%06d", time.Now().UnixNano()%1_000_000)
+
+		alice, err := walletSvc.CreateUserWithBuckets(ctx, "+254791"+suffix, "Amina Mwangi", 250_000)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		bob, err := walletSvc.CreateUserWithBuckets(ctx, "+254792"+suffix, "Kevin Kiprop", 100_000)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
+		if _, err = walletSvc.TransferP2P(ctx, "demo-p2p-"+suffix, alice.UserID, bob.UserID, 45_000, "Coffee & Lunch"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
+		mUser, err := walletSvc.CreateUserWithBuckets(ctx, "+254793"+suffix, "Artcaffe Westlands", 0)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		merch, err := merchantSvc.RegisterMerchant(ctx, merchant.RegisterMerchantInput{
+			OwnerUserID:  mUser.UserID,
+			BusinessName: "Artcaffe Westlands",
+			TillNumber:   "99" + suffix,
+			MDRBps:       150,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		_, _ = pool.Exec(ctx, `UPDATE merchants SET webhook_url = $2, webhook_secret = $3 WHERE id = $1`,
+			merch.ID, "http://127.0.0.1:8081/healthz", "whsec_demo_"+suffix)
+
+		if _, err = merchantSvc.Checkout(ctx, merchant.CheckoutInput{
+			IdempotencyKey: "demo-till-" + suffix,
+			CustomerUserID: alice.UserID,
+			Identifier:     merch.TillNumber,
+			RailChannel:    "TILL",
+			AmountMinor:    80_000,
+		}); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
+		lockTime := time.Now().Add(30 * 24 * time.Hour)
+		pot, err := savingsSvc.CreatePot(ctx, savings.CreatePotInput{
+			UserID:      bob.UserID,
+			Name:        "Emergency Reserve",
+			TargetMinor: 100_000,
+			LockUntil:   &lockTime,
+			BreakFeeBps: 250,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if _, err = savingsSvc.DepositToPot(ctx, "demo-save-"+suffix, bob.UserID, pot.ID, 30_000); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "ok",
+			"till_number": merch.TillNumber,
+		})
+	})
+
+	r.Get("/v1/ops/overview", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		buckets := map[string]int64{}
+		bRows, err := pool.Query(ctx, `SELECT bucket, COALESCE(SUM(balance_minor), 0) FROM sub_accounts GROUP BY bucket`)
+		if err == nil {
+			defer bRows.Close()
+			for bRows.Next() {
+				var b string
+				var v int64
+				if bRows.Scan(&b, &v) == nil {
+					buckets[b] = v
+				}
+			}
+		}
+
+		type txRow struct {
+			ID        string `json:"id"`
+			SeqNum    int64  `json:"seq_num"`
+			TxType    string `json:"tx_type"`
+			Reference string `json:"reference"`
+			PrevHash  string `json:"prev_hash"`
+			TxHash    string `json:"tx_hash"`
+			CreatedAt string `json:"created_at"`
+		}
+		txs := make([]txRow, 0)
+		tRows, err := pool.Query(ctx, `
+			SELECT id::text, seq_num, tx_type, reference, prev_hash, tx_hash, created_at::text
+			FROM ledger_transactions ORDER BY seq_num DESC LIMIT 20
+		`)
+		if err == nil {
+			defer tRows.Close()
+			for tRows.Next() {
+				var it txRow
+				if tRows.Scan(&it.ID, &it.SeqNum, &it.TxType, &it.Reference, &it.PrevHash, &it.TxHash, &it.CreatedAt) == nil {
+					txs = append(txs, it)
+				}
+			}
+		}
+
+		type merchantRow struct {
+			ID           string `json:"id"`
+			BusinessName string `json:"business_name"`
+			TillNumber   string `json:"till_number"`
+			MdrBps       int    `json:"mdr_bps"`
+			WebhookURL   string `json:"webhook_url"`
+		}
+		merchantsList := make([]merchantRow, 0)
+		mRows, err := pool.Query(ctx, `
+			SELECT id::text, business_name, till_number, mdr_bps, webhook_url
+			FROM merchants ORDER BY created_at DESC LIMIT 20
+		`)
+		if err == nil {
+			defer mRows.Close()
+			for mRows.Next() {
+				var m merchantRow
+				if mRows.Scan(&m.ID, &m.BusinessName, &m.TillNumber, &m.MdrBps, &m.WebhookURL) == nil {
+					merchantsList = append(merchantsList, m)
+				}
+			}
+		}
+
+		type deliveryRow struct {
+			ID         string `json:"id"`
+			EventType  string `json:"event_type"`
+			TargetURL  string `json:"target_url"`
+			HTTPStatus int    `json:"http_status"`
+			Status     string `json:"status"`
+			Attempts   int    `json:"attempts"`
+			CreatedAt  string `json:"created_at"`
+		}
+		deliveries := make([]deliveryRow, 0)
+		dRows, err := pool.Query(ctx, `
+			SELECT id::text, event_type, target_url, http_status, status, attempts, created_at::text
+			FROM merchant_webhook_deliveries ORDER BY created_at DESC LIMIT 20
+		`)
+		if err == nil {
+			defer dRows.Close()
+			for dRows.Next() {
+				var d deliveryRow
+				if dRows.Scan(&d.ID, &d.EventType, &d.TargetURL, &d.HTTPStatus, &d.Status, &d.Attempts, &d.CreatedAt) == nil {
+					deliveries = append(deliveries, d)
+				}
+			}
+		}
+
+		outboxStats, _ := outboxRelay.GetStats(ctx)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"buckets_minor":       buckets,
+			"recent_transactions": txs,
+			"merchants":           merchantsList,
+			"webhook_deliveries":  deliveries,
+			"outbox":              outboxStats,
+		})
+	})
+
 	r.Get("/v1/admin/outbox/stats", func(w http.ResponseWriter, r *http.Request) {
 		st, err := outboxRelay.GetStats(r.Context())
 		if err != nil {
@@ -550,7 +729,7 @@ korapay_platform_revenue_minor %d
 	}
 
 	go func() {
-		log.Printf("wallet-core v1.1.0 listening on :%s", port)
+		log.Printf("wallet-core v1.3.0 listening on :%s", port)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
