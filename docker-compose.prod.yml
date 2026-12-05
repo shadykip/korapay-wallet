@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: korapay-prod-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-korapay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-korapay_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-korapay_wallet}
+    volumes:
+      - korapay_prod_pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-korapay} -d ${POSTGRES_DB:-korapay_wallet}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    container_name: korapay-prod-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - korapay_prod_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  wallet-core:
+    build:
+      context: .
+      dockerfile: services/wallet-core/Dockerfile
+    container_name: korapay-prod-wallet-core
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-korapay}:${POSTGRES_PASSWORD:-korapay_secret}@postgres:5432/${POSTGRES_DB:-korapay_wallet}?sslmode=disable
+      REDIS_ADDR: redis:6379
+      PORT: "8080"
+      MPESA_WEBHOOK_SECRET: ${MPESA_WEBHOOK_SECRET:-korapay_prod_mpesa_secret}
+    ports:
+      - "127.0.0.1:18080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  webhook-dispatcher:
+    build:
+      context: .
+      dockerfile: services/webhook-dispatcher/Dockerfile
+    container_name: korapay-prod-webhook-dispatcher
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-korapay}:${POSTGRES_PASSWORD:-korapay_secret}@postgres:5432/${POSTGRES_DB:-korapay_wallet}?sslmode=disable
+      REDIS_ADDR: redis:6379
+      PORT: "8081"
+    ports:
+      - "127.0.0.1:18081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      wallet-core:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_WALLET_API_URL: ""
+    container_name: korapay-prod-web
+    ports:
+      - "127.0.0.1:18088:80"
+    depends_on:
+      wallet-core:
+        condition: service_healthy
+
+volumes:
+  korapay_prod_pgdata:
+  korapay_prod_redisdata:
