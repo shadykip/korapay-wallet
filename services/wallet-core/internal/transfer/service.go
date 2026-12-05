@@ -12,6 +12,11 @@ import (
 	"github.com/shadykip/korapay-wallet/services/wallet-core/internal/ledger"
 )
 
+var (
+	ErrSelfTransfer  = errors.New("cannot transfer funds to the same user")
+	ErrInvalidAmount = errors.New("transfer amount must be positive")
+)
+
 type Service struct {
 	pool   *pgxpool.Pool
 	engine *ledger.Engine
@@ -22,15 +27,15 @@ func NewService(pool *pgxpool.Pool, engine *ledger.Engine, guards *guardrails.Gu
 	return &Service{pool: pool, engine: engine, guards: guards}
 }
 
-type UserWallet struct {
+type WalletProfile struct {
 	UserID      uuid.UUID        `json:"user_id"`
-	PhoneNumber string           `json:"phone_number"`
+	PhoneE164   string           `json:"phone_e164"`
 	FullName    string           `json:"full_name"`
 	KYCTier     int16            `json:"kyc_tier"`
 	BalancesKES map[string]int64 `json:"balances_kes_minor"`
 }
 
-func (s *Service) CreateUserWithBuckets(ctx context.Context, phone, fullName string, initialDepositMinor int64) (*UserWallet, error) {
+func (s *Service) CreateUserWithBuckets(ctx context.Context, phoneE164, fullName string, initialTopupMinor int64) (*WalletProfile, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, err
@@ -38,30 +43,22 @@ func (s *Service) CreateUserWithBuckets(ctx context.Context, phone, fullName str
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var userID uuid.UUID
-	var kycTier string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO users (phone_number, full_name)
+		INSERT INTO users (phone_e164, full_name)
 		VALUES ($1, $2)
-		RETURNING id, kyc_tier
-	`, phone, fullName).Scan(&userID, &kycTier)
+		RETURNING id
+	`, phoneE164, fullName).Scan(&userID)
 	if err != nil {
 		return nil, fmt.Errorf("insert user: %w", err)
 	}
 
 	buckets := []string{"AVAILABLE", "HELD", "SAVINGS"}
-	var availableSubID uuid.UUID
-	for _, b := range buckets {
-		var subID uuid.UUID
-		err = tx.QueryRow(ctx, `
+	for _, bucket := range buckets {
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO sub_accounts (user_id, owner_type, bucket, currency, balance_minor)
 			VALUES ($1, 'USER', $2, 'KES', 0)
-			RETURNING id
-		`, userID, b).Scan(&subID)
-		if err != nil {
-			return nil, fmt.Errorf("create %s sub_account: %w", b, err)
-		}
-		if b == "AVAILABLE" {
-			availableSubID = subID
+		`, userID, bucket); err != nil {
+			return nil, fmt.Errorf("provision bucket %s: %w", bucket, err)
 		}
 	}
 
@@ -69,30 +66,34 @@ func (s *Service) CreateUserWithBuckets(ctx context.Context, phone, fullName str
 		return nil, err
 	}
 
-	if initialDepositMinor > 0 {
+	if initialTopupMinor > 0 {
+		availID, err := s.lookupUserBucket(ctx, userID, "AVAILABLE", "KES")
+		if err != nil {
+			return nil, err
+		}
 		clearingID, err := s.lookupSystemBucket(ctx, "MPESA_CLEARING", "KES")
 		if err != nil {
 			return nil, err
 		}
-		_, err = s.engine.PostTransaction(ctx, ledger.PostRequest{
-			IdempotencyKey: fmt.Sprintf("seed-deposit-%s", userID.String()),
-			TxType:         "DEPOSIT_MPESA",
+		_, err = s.engine.PostTransaction(ctx, ledger.PostTransactionInput{
+			IdempotencyKey: fmt.Sprintf("seed-topup-%s", userID.String()),
+			TxType:         "TOPUP_MPESA",
 			Reference:      "INITIAL_SEED",
-			Description:    "Initial wallet funding",
+			Metadata:       map[string]any{"source": "onboarding_seed"},
 			Postings: []ledger.Posting{
-				{SubAccountID: clearingID, Direction: ledger.Debit, AmountMinor: initialDepositMinor, Currency: "KES"},
-				{SubAccountID: availableSubID, Direction: ledger.Credit, AmountMinor: initialDepositMinor, Currency: "KES"},
+				{SubAccountID: clearingID, Direction: ledger.Debit, AmountMinor: initialTopupMinor, Currency: "KES"},
+				{SubAccountID: availID, Direction: ledger.Credit, AmountMinor: initialTopupMinor, Currency: "KES"},
 			},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("seed deposit: %w", err)
+			return nil, err
 		}
 	}
 
 	return s.GetWalletProfile(ctx, userID)
 }
 
-func (s *Service) UpdateKYCTier(ctx context.Context, userID uuid.UUID, tier int16) (*UserWallet, error) {
+func (s *Service) UpdateKYCTier(ctx context.Context, userID uuid.UUID, tier int16) (*WalletProfile, error) {
 	if s.guards == nil {
 		return nil, fmt.Errorf("guardrails not configured")
 	}
@@ -102,22 +103,20 @@ func (s *Service) UpdateKYCTier(ctx context.Context, userID uuid.UUID, tier int1
 	return s.GetWalletProfile(ctx, userID)
 }
 
-func (s *Service) GetWalletProfile(ctx context.Context, userID uuid.UUID) (*UserWallet, error) {
-	var w UserWallet
-	w.UserID = userID
-	w.BalancesKES = make(map[string]int64)
+func (s *Service) GetWalletProfile(ctx context.Context, userID uuid.UUID) (*WalletProfile, error) {
+	var p WalletProfile
+	p.UserID = userID
+	p.BalancesKES = make(map[string]int64)
 
 	err := s.pool.QueryRow(ctx, `
-		SELECT phone_number, full_name, kyc_tier FROM users WHERE id = $1
-	`, userID).Scan(&w.PhoneNumber, &w.FullName, &w.KYCTier)
+		SELECT phone_e164, full_name, kyc_tier FROM users WHERE id = $1
+	`, userID).Scan(&p.PhoneE164, &p.FullName, &p.KYCTier)
 	if err != nil {
 		return nil, err
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT bucket, balance_minor
-		FROM sub_accounts
-		WHERE user_id = $1 AND currency = 'KES'
+		SELECT bucket, balance_minor FROM sub_accounts WHERE user_id = $1 AND currency = 'KES'
 	`, userID)
 	if err != nil {
 		return nil, err
@@ -130,36 +129,36 @@ func (s *Service) GetWalletProfile(ctx context.Context, userID uuid.UUID) (*User
 		if err := rows.Scan(&bucket, &bal); err != nil {
 			return nil, err
 		}
-		w.BalancesKES[bucket] = bal
+		p.BalancesKES[bucket] = bal
 	}
-	return &w, rows.Err()
+	return &p, rows.Err()
 }
 
-func (s *Service) TransferP2P(ctx context.Context, idempotencyKey string, fromUserID, toUserID uuid.UUID, amountMinor int64, note string) (*ledger.TxReceipt, error) {
-	if fromUserID == toUserID {
-		return nil, fmt.Errorf("cannot transfer to self")
+func (s *Service) TransferP2P(ctx context.Context, idempotencyKey string, senderUserID, receiverUserID uuid.UUID, amountMinor int64, note string) (*ledger.TransactionRecord, error) {
+	if senderUserID == receiverUserID {
+		return nil, ErrSelfTransfer
 	}
 	if amountMinor <= 0 {
-		return nil, ledger.ErrInvalidAmount
+		return nil, ErrInvalidAmount
 	}
 
 	var releaseVelocity func()
 	if s.guards != nil {
 		var err error
-		releaseVelocity, err = s.guards.CheckAndReserveTransfer(ctx, fromUserID, toUserID, amountMinor, idempotencyKey)
+		releaseVelocity, err = s.guards.CheckAndReserveTransfer(ctx, senderUserID, receiverUserID, amountMinor, idempotencyKey)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	fromSubID, err := s.lookupUserBucket(ctx, fromUserID, "AVAILABLE", "KES")
+	senderAvail, err := s.lookupUserBucket(ctx, senderUserID, "AVAILABLE", "KES")
 	if err != nil {
 		if releaseVelocity != nil {
 			releaseVelocity()
 		}
 		return nil, err
 	}
-	toSubID, err := s.lookupUserBucket(ctx, toUserID, "AVAILABLE", "KES")
+	receiverAvail, err := s.lookupUserBucket(ctx, receiverUserID, "AVAILABLE", "KES")
 	if err != nil {
 		if releaseVelocity != nil {
 			releaseVelocity()
@@ -167,14 +166,18 @@ func (s *Service) TransferP2P(ctx context.Context, idempotencyKey string, fromUs
 		return nil, err
 	}
 
-	receipt, err := s.engine.PostTransaction(ctx, ledger.PostRequest{
+	rec, err := s.engine.PostTransaction(ctx, ledger.PostTransactionInput{
 		IdempotencyKey: idempotencyKey,
 		TxType:         "P2P_TRANSFER",
-		Reference:      fmt.Sprintf("%s->%s", fromUserID.String()[:8], toUserID.String()[:8]),
-		Description:    note,
+		Reference:      fmt.Sprintf("P2P:%s->%s", senderUserID.String()[:8], receiverUserID.String()[:8]),
+		Metadata: map[string]any{
+			"sender_user_id":   senderUserID.String(),
+			"receiver_user_id": receiverUserID.String(),
+			"note":             note,
+		},
 		Postings: []ledger.Posting{
-			{SubAccountID: fromSubID, Direction: ledger.Debit, AmountMinor: amountMinor, Currency: "KES"},
-			{SubAccountID: toSubID, Direction: ledger.Credit, AmountMinor: amountMinor, Currency: "KES"},
+			{SubAccountID: senderAvail, Direction: ledger.Debit, AmountMinor: amountMinor, Currency: "KES"},
+			{SubAccountID: receiverAvail, Direction: ledger.Credit, AmountMinor: amountMinor, Currency: "KES"},
 		},
 	})
 	if err != nil {
@@ -183,10 +186,10 @@ func (s *Service) TransferP2P(ctx context.Context, idempotencyKey string, fromUs
 		}
 		return nil, err
 	}
-	if receipt.Replayed && releaseVelocity != nil {
+	if rec.Replayed && releaseVelocity != nil {
 		releaseVelocity()
 	}
-	return receipt, nil
+	return rec, nil
 }
 
 func (s *Service) lookupUserBucket(ctx context.Context, userID uuid.UUID, bucket, currency string) (uuid.UUID, error) {
